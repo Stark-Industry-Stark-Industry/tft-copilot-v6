@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tft-copilot-v6"
+version = "0.1.0"
+description = "TFT Copilot V6 engineering scaffold"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["pydantic>=2,<3"]
+
+[project.optional-dependencies]
+sandbox = ["numpy", "scipy", "pettingzoo"]
+data = ["riotwatcher"]
+vision = ["numpy", "onnxruntime", "rapidocr-onnxruntime", "windows-capture; sys_platform == 'win32'"]
+overlay = ["PyQt6"]
+train = ["numpy", "scipy", "torch", "onnxruntime"]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["core", "core.*", "adapters", "adapters.*", "pipelines", "pipelines.*"]
+namespaces = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
