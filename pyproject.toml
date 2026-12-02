@@ -11,11 +11,12 @@ requires-python = ">=3.11"
 dependencies = ["pydantic>=2,<3"]
 
 [project.optional-dependencies]
-sandbox = ["numpy", "scipy", "pettingzoo"]
+sandbox = ["numpy", "scipy", "pettingzoo", "httpx"]
 data = ["Pillow>=11", "riotwatcher"]
 vision = ["numpy", "onnxruntime", "rapidocr-onnxruntime", "windows-capture; sys_platform == 'win32'"]
 overlay = ["PyQt6"]
-train = ["numpy", "scipy", "torch", "onnxruntime"]
+train = ["numpy", "scipy", "torch", "onnxruntime", "onnx"]
+combat = ["numpy", "onnx", "onnxruntime"]
 dev = ["pytest"]
 
 [tool.setuptools.packages.find]

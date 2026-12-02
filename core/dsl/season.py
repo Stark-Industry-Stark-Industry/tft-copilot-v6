@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 BASE_STAGE_DAMAGE = (0, 2, 6, 7, 10, 12, 17, 150)
-Cost = Annotated[int, Field(ge=1, le=7)]
+Tier = Annotated[int, Field(ge=1, le=5)]
 
 
 class SeasonRules(BaseModel):
@@ -14,8 +14,8 @@ class SeasonRules(BaseModel):
 
     patch: str
     set_number: Annotated[int, Field(gt=0)]
-    pool_copies: dict[Cost, Annotated[int, Field(gt=0)]]
-    shop_odds: dict[int, dict[Cost, Annotated[float, Field(ge=0, le=1)]]]
+    pool_copies: dict[Tier, Annotated[int, Field(gt=0)]]
+    shop_odds: dict[int, dict[Tier, Annotated[float, Field(ge=0, le=1)]]]
     base_stage_damage: tuple[int, ...] = BASE_STAGE_DAMAGE
     roll_gold: Annotated[int, Field(gt=0)] = 2
     shop_slots: Literal[5] = 5
@@ -44,7 +44,7 @@ class SeasonRules(BaseModel):
             raise ValueError("stage must be a positive integer")
         return self.base_stage_damage[min(stage, len(self.base_stage_damage)) - 1]
 
-    def slot_probability(self, level: int, cost: Cost) -> float:
-        if cost not in self.pool_copies:
-            raise ValueError(f"unknown cost tier {cost}")
-        return self.shop_odds[level].get(cost, 0.0)
+    def slot_probability(self, level: int, tier: Tier) -> float:
+        if tier not in self.pool_copies:
+            raise ValueError(f"unknown pool tier {tier}")
+        return self.shop_odds[level].get(tier, 0.0)
