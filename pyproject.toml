@@ -12,7 +12,7 @@ dependencies = ["pydantic>=2,<3"]
 
 [project.optional-dependencies]
 sandbox = ["numpy", "scipy", "pettingzoo"]
-data = ["riotwatcher"]
+data = ["Pillow>=11", "riotwatcher"]
 vision = ["numpy", "onnxruntime", "rapidocr-onnxruntime", "windows-capture; sys_platform == 'win32'"]
 overlay = ["PyQt6"]
 train = ["numpy", "scipy", "torch", "onnxruntime"]
@@ -21,6 +21,9 @@ dev = ["pytest"]
 [tool.setuptools.packages.find]
 include = ["core", "core.*", "adapters", "adapters.*", "pipelines", "pipelines.*"]
 namespaces = false
+
+[tool.setuptools.package-data]
+"core.dsl" = ["rules/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
