@@ -196,8 +196,10 @@ class GoatCombatFeatures:
     def encode(self, board: CombatBoard) -> tuple:
         if board.set_number != SET_NUMBER:
             raise ValueError("the CombatNet vocabulary is scoped to Set 18")
-        units = tuple((unit.apiName, unit.stars, tuple(unit.items)) for _, unit in sorted(board.units.items()))
-        return self._cached(units)
+        # CombatNet mean-pools the input slots. Only overflow requires sorting for a stable cutoff.
+        units = board.units
+        snapshots = units.values() if len(units) <= BOARD_CAPACITY else (units[cell] for cell in sorted(units))
+        return self._cached(tuple((unit.apiName, unit.stars, unit.items) for unit in snapshots))
 
     def _encode(self, units: tuple) -> tuple:
         import numpy as np

@@ -53,3 +53,36 @@ py -3.13 -m venv .venv
 ```
 
 SQLite 留存对局快照、每名玩家的名次、最后生存回合与等级。配对只使用同局且最后生存回合相差至多三轮的终局样本。名次标签表示同局终局排序。
+
+## Step 3–6 本地运行与验收
+
+保留当前工作树和已有 Step 1 缓存。Windows Python 3.13 环境依赖和检查命令如下。
+
+```powershell
+$py = "./.venv/Scripts/python.exe"
+& $py -m pip install -e ".[sandbox,combat,data,vision,overlay,train,dev]"
+& $py -m pip check
+& $py -m pytest -q
+& $py -m pipelines.sandbox_benchmark --games 200 --seed-start 2048 --workers 5 --output runs/step3/arena.json
+```
+
+独立验证集应来自不同场录像或不同对局。原型 NPZ 使用 `x`（归一化 RGB、NCHW）和 `y`（类索引）。训练与验证必须采用相同标签表。校准 NPZ 的 `x` 前两列依次为基础胜负 logit 和掉血估值，可以附加已对齐的局面数值特征。其 `y` 两列为实际胜负和实测掉血。带基线特征的炼油结果会导出校准 NPZ。
+
+在显卡机器上安装与驱动匹配的 CUDA 版 PyTorch，再从项目根目录执行以下命令。命令中的路径是输入约定。训练和验证档案按不同录像或对局制作。使用 `--resume runs/proto/proto3d.pt` 等路径可续训，并将 `--epochs` 设置为大于检查点轮数的目标值。 [PyTorch 安装入口](https://pytorch.org/get-started/locally/)
+
+```powershell
+& $py -m pipelines.video_refinery --video inputs/master.mp4 --vision inputs/vision.json --anchors inputs/anchors.json --catalog runs/step1-set19/catalog.json --output runs/refinery
+& $py -m pipelines.train_3d_proto --train inputs/proto-train.npz --val inputs/proto-val.npz --labels inputs/proto-labels.json --device cuda --output runs/proto
+& $py -m pipelines.train_combat_cal --train inputs/combat-train.npz --val inputs/combat-val.npz --device cuda --output runs/combat
+& $py -m adapters.tft_pc.hud --vision inputs/vision.json --catalog runs/step1-set19/catalog.json --telemetry runs/hud
+```
+
+`vision.json` 至少提供 `phase`，其模型规格包含 `weights`（相对于配置的 ONNX 路径）和 `labels`（模型输出顺序，对应八个 `FsmState` 值）。可选 `threshold`、`size`，以及其他独立模型规格 `shop`、`home_badge`、`return_home`、`opponents`、`swords`、`bench`、`board`、`rival_board`、`items`、`augments`、`augment_pillar`、`star_flash`、`combat_result`。数字模型使用 `digits` 指定相对 ONNX 路径。可用 `regions` 指向实录重新标定的 ROI JSON。单位标签采用 `apiName@星级` 或 `EMPTY`，装备在来源有独立证据时可采用 `apiName@PVE_ORB` 等标签。备用的中文 OCR 使用真实静态目录查找名称。
+
+`anchors.json` 将 ROI 名称映射到实录参考图像的相对路径，例如 `{"gold":"anchors/gold.png","stage":"anchors/stage.png"}`。如已有带时标的独立识别结果，可通过 `--observations` 提供 JSONL。每行含 `state` 和 `quality`，可附 `rival_board`、`combat_won`、`star_flash`、`offered` 和 `baseline_features`。真实排位验证还需 Riot 密钥及同赛季战斗数据。Set 18 的沙盒规则和当前 Set 19 的目录分开使用。未配真实模型时，CPU 冒烟可使用以下入口。
+
+```powershell
+& $py -m pipelines.train_3d_proto --dummy --epochs 1 --device cpu --output runs/step6/proto
+& $py -m pipelines.train_combat_cal --dummy --epochs 1 --device cpu --output runs/step6/combat
+& $py -m pipelines.eval_benchmark --dummy --output runs/step6/metrics.json
+```

@@ -91,21 +91,24 @@ class OnnxCombatNet:
         options.inter_op_num_threads = 1
         self.session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
         self.encoder = encoder
-        self._stack = np.stack
+        self._array = np.array
         meta = self.session.get_modelmeta().custom_metadata_map
         if meta.get("architecture") != ARCHITECTURE or meta.get("encoder") != encoder.signature:
             raise ValueError("ONNX CombatNet metadata does not match the pinned architecture and season vocabulary")
         self.weights = meta.get("weights", "unknown")
         self.names = tuple(f"{side}_{field}" for side in ("a", "b") for field in FEATURES)
+        self._run = self.session.run
         if tuple(item.name for item in self.session.get_inputs()) != self.names:
             raise ValueError("unexpected CombatNet feature signature")
 
     def evaluate_batch(self, pairs: Sequence[CombatPair]) -> tuple[CombatEstimate, ...]:
         if not pairs:
             return ()
-        boards = ([self.encoder.encode(pair.a) for pair in pairs], [self.encoder.encode(pair.b) for pair in pairs])
-        features = [self._stack(column) for side in boards for column in zip(*side, strict=True)]
-        probabilities, = self.session.run(["win_probability"], dict(zip(self.names, features, strict=True)))
+        encode = self.encoder.encode
+        rows_a = [encode(pair.a) for pair in pairs]
+        rows_b = [encode(pair.b) for pair in pairs]
+        features = (self._array(column) for side in (rows_a, rows_b) for column in zip(*side, strict=True))
+        probabilities, = self._run(["win_probability"], dict(zip(self.names, features, strict=True)))
         if probabilities.shape != (len(pairs),):
             raise ValueError("unexpected CombatNet output batch shape")
         return tuple(CombatEstimate(backend=Backend.COMBAT_NET, win_probability=float(p)) for p in probabilities)
