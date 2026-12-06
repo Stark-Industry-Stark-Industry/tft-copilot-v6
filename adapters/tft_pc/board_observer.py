@@ -19,9 +19,10 @@ def find_health_anchors(image, hsv_bounds, size):
 
 class BoardObserver:
     def __init__(self, geometry: BoardGeometry, classifier, *, identities, traits_by_api, hsv_bounds,
-                 size, frames=3, min_confidence=.35, item_icons=None, item_slots=()):
+                 size, frames=3, min_confidence=.35, item_icons=None, item_slots=(), emblem_traits=None):
         self.geometry, self.classifier = geometry, classifier
         self.identities, self.traits = identities, traits_by_api
+        self.emblem_traits = emblem_traits or {}
         self.hsv_bounds, self.size, self.min_confidence = hsv_bounds, size, min_confidence
         self.item_icons, self.item_slots = item_icons, tuple(item_slots)
         if len(self.item_slots) > 3 or any(len(slot) != 4 or slot[0] >= slot[2] or slot[1] >= slot[3]
@@ -41,7 +42,7 @@ class BoardObserver:
         self.votes.window.clear()
 
     def observe(self, image, *, timestamp_ms, owner, stage, seconds, capacity=None, trait_counts=None,
-                expected_board_count=None, augment_capacity=0):
+                expected_board_count=None, augment_capacity=0, inventory=None):
         scope = ("home", stage) if owner is None else ("scout", owner)
         if self._last_ms is not None and timestamp_ms <= self._last_ms:
             return None
@@ -70,7 +71,7 @@ class BoardObserver:
         prior = self.previous.get(owner, {})
         for cell, ranked in zip(cells, self.classifier.rank(crops, top_k=4), strict=True):
             candidates = []
-            equipment = self._items(image, anchors[mapping[cell]]) if self.item_icons else None
+            equipment = self._items(image, anchors[mapping[cell]])
             for label, probability in ranked:
                 api, _, star = label.partition("@")
                 if api in self.identities and (not star or star in {"1", "2", "3", "4"}):
@@ -88,7 +89,8 @@ class BoardObserver:
         if expected_board_count is None and board_size < sum(not key.startswith("bench:") for key in prior):
             return None
         resolved = reconcile(voted, previous=prior, traits_by_api=self.traits, trait_counts=trait_counts,
-                             capacity=None if capacity is None else capacity + augment_capacity)
+                             capacity=None if capacity is None else capacity + augment_capacity,
+                             inventory=inventory, emblem_traits=self.emblem_traits)
         if resolved is None:
             return None
         self.previous[owner] = resolved
@@ -99,6 +101,8 @@ class BoardObserver:
 
 
     def _items(self, image, anchor):
+        if self.item_icons is None:
+            return None
         height, width = image.shape[:2]
         x, y = anchor
         names = []
@@ -110,4 +114,4 @@ class BoardObserver:
             name = self.item_icons.match(image[y1:y2, x1:x2])
             if name:
                 names.append(name)
-        return tuple(names) if names else None
+        return tuple(names)

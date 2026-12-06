@@ -78,6 +78,7 @@ class GameState(Contract):
     fsm_state: FsmState
     stage_round: StageRound | None = None
     prep_seconds_left: Counter | None = None
+    prep_timer_observed_ms: Counter | None = None
     hp: int | None = None
     gold: Counter | None = None
     level: Counter | None = None
@@ -91,6 +92,8 @@ class GameState(Contract):
     augments: AugmentSlots = (None, None, None)
     active_traits: dict[ApiName, Counter] = Field(default_factory=dict)
     eligible_opponents: tuple[PlayerId, ...] = ()
+    alive_opponents: tuple[PlayerId, ...] | None = None
+    scouted_opponent: PlayerId | None = None
     opponent_cache: dict[PlayerId, OpponentSnapshot] = Field(default_factory=dict)
 
 
@@ -161,4 +164,5 @@ class ActionPlan(Contract):
 
 
 class RenderCmd(ActionPlan):
+    positioning_tip: str | None = None
     rationale_zh: tuple[str, str] | None = None

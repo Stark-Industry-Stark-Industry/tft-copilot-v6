@@ -40,6 +40,7 @@ def test_votes_require_contiguous_observations_and_accumulate_probability():
     assert votes.append({"0,0": (option("B", .55), option("A", .45))}) == {}
     result = votes.append({"0,0": (option("A", .7, 2), option("B", .3))})
     assert result["0,0"][0].unit == UnitSnapshot(apiName="A")
+    assert "0,0" in votes.append({})
     assert votes.append({}) == {}
 
 
@@ -98,3 +99,37 @@ def test_holdout_metrics_charge_false_positives_and_unknown_units():
     assert result["cells"] == 37 and result["occupied_union"] == 3
     assert result["exact_frames"] == 0 and result["identity"] == pytest.approx(1 / 3)
     assert result["all_cells"] == pytest.approx(35 / 37)
+
+
+def test_emblem_counts_only_on_board_and_never_double_counts_innate_trait():
+    cells = {"0,0": (option("A", .9, items=("XEmblem",)),),
+             "0,1": (option("B", .8, items=("YEmblem",)), option("C", .95)),
+             "bench:0": (option("D", .9, items=("YEmblem",)),)}
+    kwargs = {"previous": {}, "traits_by_api": {"A": ("X",)}, "trait_counts": {"X": 1, "Y": 1},
+              "emblem_traits": {"XEmblem": ("X",), "YEmblem": ("Y",)}}
+    assert reconcile(cells, **kwargs)["0,1"].apiName == "B"
+    assert reconcile(cells, inventory={"YEmblem": 1}, **kwargs) is None
+
+
+def test_early_late_boundary_and_inventory_observer(monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from adapters.tft_pc import board_observer
+
+    img = np.empty((100, 100, 3))
+    geom = SimpleNamespace(locate=lambda anchors: {"0,0": 0}, row_offsets=(.2,) * 4)
+    classifier = SimpleNamespace(rank=lambda crops, top_k: ((("A", .9),),))
+    observer = board_observer.BoardObserver(geom, classifier, identities={"A"}, traits_by_api={},
+                                           hsv_bounds=(), size=(), item_icons=object())
+    assert observer._items(img, (.5, .5)) == ()
+    observer.item_icons = None
+    assert observer._items(img, (.5, .5)) is None
+    monkeypatch.setattr(board_observer, "find_health_anchors", lambda *args: [(0.5, 0.5)])
+    seen = []
+    def solve(*args, **kwargs):
+        seen.append(kwargs["inventory"])
+        return {"0,0": UnitSnapshot(apiName="A")}
+    monkeypatch.setattr(board_observer, "reconcile", solve)
+    for t in (0, 80, 160):
+        observer.observe(img, timestamp_ms=t, owner=None, stage="2-3", seconds=2.5, inventory={"a": 0})
+    assert seen == [{"a": 0}]

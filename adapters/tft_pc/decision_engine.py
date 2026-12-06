@@ -7,6 +7,10 @@ from pathlib import Path
 import json
 
 from adapters.tft_pc.combat_catalog import catalog_tier, load_symbolic_backend
+from core.combat.evaluator import Backend, CombatEvaluator
+from core.combat.positioning import UnitTactics
+from core.planner.positioning import PositioningPlanner
+from core.planner.scouting import ScoutPositioning
 from core.dsl.dps import marginal_dps
 from core.dsl.season import SeasonRules
 from core.interface.guardrails import preparation_guardrails
@@ -19,6 +23,9 @@ from dataclasses import replace
 class LiveDecisionEngine:
     catalog_path: Path
     rules_path: Path | None = None
+    position_profiles: Path | None = None
+    goat_source: Path | None = None
+    goat_raw: Path | None = None
 
     @cached_property
     def catalog(self):
@@ -46,19 +53,52 @@ class LiveDecisionEngine:
     def matching(self):
         return MatchPool()
 
+    @cached_property
+    def positioning(self):
+        champions = self.catalog["champions"]
+        roster = {}
+        for api, row in champions.items():
+            stats = row.get("stats") or {}
+            reach = int(stats.get("range") or 0)
+            if reach:
+                role = "carry" if reach >= 3 else "tank" if (stats.get("armor") or 0) >= 45 else "fighter"
+                roster[api] = UnitTactics(role=role, reach=reach)
+        if self.position_profiles:
+            profile = json.loads(self.position_profiles.read_bytes())
+            if profile["set_number"] != self.catalog["set_number"] or set(profile["units"]) - champions.keys():
+                raise ValueError("positioning profiles must match the loaded champion catalog")
+            roster.update({api: UnitTactics(**data) for api, data in profile["units"].items()})
+        evaluator = None
+        if self.goat_source is not None:
+            from adapters.tft_pc.goat_bridge import GoatBridge, GoatTickBackend
+            if self.catalog["set_number"] != 18 or self.rules_path is None or self.goat_raw is None:
+                raise ValueError("GOAT positioning requires the Set 18 catalog, rules and raw Set 18 source")
+            import sys
+            sys.path.insert(0, str(self.goat_source))
+            bridge = GoatBridge(self.rules_path, self.catalog_path, self.goat_raw)
+            evaluator = CombatEvaluator({Backend.TICK: GoatTickBackend(bridge, trials=2)})
+        return ScoutPositioning(PositioningPlanner(roster, evaluator), self.catalog["set_number"])
+
     def __call__(self, state: GameState) -> RenderCmd:
         if state.fsm_state in {FsmState.LOBBY, FsmState.GAME_OVER}:
             self.__dict__.pop("matching", None)
+            if "positioning" in self.__dict__:
+                self.positioning.clear()
             return RenderCmd(state_epoch=state.state_epoch)
         visible = {player for player, snapshot in state.opponent_cache.items() if not snapshot.eliminated}
-        self.matching.observe({"SELF", *visible, *state.eligible_opponents})
+        alive = visible | set(state.eligible_opponents) if state.alive_opponents is None else set(state.alive_opponents)
+        self.matching.observe({"SELF", *alive})
+        next_pool = self.matching.probabilities("SELF", state.eligible_opponents or None)
+        preview = self.positioning.advise(state, next_pool)
+        if state.fsm_state == FsmState.PREP_SCOUTING:
+            return RenderCmd(state_epoch=state.state_epoch, target_board_layout=preview.layout,
+                             positioning_tip=preview.tip)
         if state.fsm_state == FsmState.COMBAT_HOME:
-            next_pool = self.matching.probabilities("SELF", state.eligible_opponents or None)
             probable = next(iter(next_pool), None)
             explanation = (f"下轮注意 {probable} 的站位。" if probable else "留意对手前排与主输出的位置。")
             return RenderCmd(state_epoch=state.state_epoch,
                              rationale_zh=("战斗开始，观察主输出是否被优先攻击。", explanation),
-                             target_board_layout=state.board)
+                             target_board_layout=preview.layout, positioning_tip=preview.tip)
         own = Counter(unit.apiName for unit in (*state.bench, *state.board.values()) if unit and unit.stars == 1)
         targets = tuple(api for api, _ in own.most_common() if api in self.catalog["champions"])
         strategy = StrategyDirective(source_epoch=state.state_epoch, unit_priorities=targets, tempo_mode="SYMBOLIC",
@@ -77,7 +117,8 @@ class LiveDecisionEngine:
             plan = plan.model_copy(update={"carousel_ranking": ranked, "item_slams": slams,
                                           "atomic_next_action": action or plan.atomic_next_action,
                                           "guardrail_alerts": tuple(dict.fromkeys((*plan.guardrail_alerts, *alerts)))})
-        return RenderCmd(**plan.model_dump())
+        return RenderCmd(**(plan.model_dump() | {"target_board_layout": preview.layout}),
+                         positioning_tip=preview.tip)
 
     def _slot_probability(self, state, own, target, rules):
         champions = self.catalog["champions"]

@@ -102,7 +102,8 @@ def _brain(fast, slow, states, renders, epoch, stop, vision_done, done):
                     break
             if state is not None and state.state_epoch == epoch.value:
                 publish(state, fast(state))
-                if slow is not None and state.fsm_state in {FsmState.PREP_HOME, FsmState.COMBAT_HOME, FsmState.CAROUSEL}:
+                if slow is not None and state.fsm_state in {FsmState.PREP_HOME, FsmState.PREP_SCOUTING,
+                                                               FsmState.COMBAT_HOME, FsmState.CAROUSEL}:
                     pending = state
                 else:
                     pending = None

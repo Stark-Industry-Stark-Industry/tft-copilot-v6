@@ -99,3 +99,11 @@ $py = "./.venv/Scripts/python.exe"
 在已有 `vision.json` 中添加 `board3d`。其 `geometry` 指向标定 JSON，`prototype` 使用原有模型规格并支持将 `labels` 指向 3D 训练脚本的标签文件。实录上测量 HSV 筛选上下界以及血条宽、高的相对范围，分别存入 `hsv_bounds`（两组 HSV 值）及 `health_bar_size`（最小宽、最大宽、最小高、最大高）。可覆盖 `vote_frames`（3–5）和 `min_confidence`。可选 `item_slots` 接受最多三个基于血条中心的相对矩形。其识别模板来自目录中的官方 PNG。可选 `trait_counts` 接受一个独立模型，其分类标签采用 `apiName@人数|apiName@人数`，仅在知道羁绊准确人数时提供给对账器。
 
 留出标注每行为一个 JSON 对象，含 `timestamp_ms`、`board`，自家样本另含九槽 `bench`，对手样本提供 `player`。报告同时计算全格、整帧和已占用格并集的准确率，以便区分分类表现和空格占比。适配器可在已有 2D 识别链运行。当前公开 Set 13 样本只用于视觉定位探针。Set 19 模型训练和保留录像验收使用同赛季真实数据。
+
+## Step 8 站位与侦察
+
+HUD 会在缺少有效对手快照时显示 `[1]` 侦察提示，玩家自行切屏。视觉层依据 `opponents` 识别到的目标刷新缓存，异步决策收到变化后重新计算，回到己方后显示当前和建议站位。倒计时低于 12 秒时只保留单枚换位，低于 5 秒清除换位建议。可在 `vision.json` 配置 `alive_opponents` 来读取确切的存活对手列表，标签用 `|` 分隔。确认只剩一名对手后，求解最多 6×4 的 Maximin 混合防守，每轮固定一次抽样。
+
+粗筛用轴坐标开局威胁和有限换位搜索。Set 18 可使用相同赛季的真实 Tick 引擎进行并发排序，命令需同时提供 `--goat-source runs/step2-goat-source/src`、`--goat-raw runs/step1-set19/sources/communitydragon/en_us.json`、Set 18 规则和双语参考目录。Set 19 与 Tick 超时时使用具有位置信息的开局战斗代理。可用 `--position-profiles` 注入本赛季角色和能力类型。JSON 顶层包含 `set_number` 和 `units`。后者按 `apiName` 索引，支持 `role`、`power`、`reach`、`pattern`（`line` 或 `cone`）、`jumps`、`zephyr` 和 `aura`。当前 Set 19 静态目录的未知能力依靠战斗角色默认估计。
+
+真实阶段 7 对账可在 `board3d.emblem_traits` 提供已确认的纹章关联。独立的 `equipment_inventory` 视觉分类标签采用 `装备ID@全队库存上限|装备ID@全队库存上限`。只有观察到全队或局面库存上限时才使用此信息，装备栏内的散件数量不可直接当作全队库存。

@@ -12,6 +12,7 @@ class Backend(StrEnum):
     COMBAT_NET = "A"
     TICK = "B"
     BRADLEY_TERRY = "C"
+    POSITION_PROXY = "POSITION_PROXY"
 
 
 class CombatBoard(Contract):

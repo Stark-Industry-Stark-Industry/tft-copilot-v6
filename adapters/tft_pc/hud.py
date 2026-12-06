@@ -121,14 +121,25 @@ def run_overlay(incoming, epoch, stop, done, *, telemetry: Path, geometry=None, 
             elif state.fsm_state == FsmState.COMBAT_HOME and command.rationale_zh:
                 for i, sentence in enumerate(command.rationale_zh):
                     painter.drawText(x, 55 + 30 * i, sentence)
-                for side, layout in enumerate((state.board, command.target_board_layout)):
-                    for row in range(4):
-                        for col in range(7):
-                            color = "#62dbb0" if f"{row},{col}" in layout else "#435463"
-                            painter.setBrush(QColor(color))
-                            painter.drawEllipse(x + side * 160 + col * 16 + row % 2 * 8, 115 + row * 14, 10, 10)
             elif state.fsm_state == FsmState.CAROUSEL and command.carousel_ranking:
                 painter.drawText(x, 55, "选秀优先  " + " / ".join(command.carousel_ranking[:3]))
+            if command.positioning_tip:
+                y = 260 if state.fsm_state == FsmState.PREP_HOME else 126
+                painter.setPen(QColor("#edfbff"))
+                painter.drawText(x, y, command.positioning_tip)
+                if command.target_board_layout:
+                    for side, layout in enumerate((state.board, command.target_board_layout)):
+                        painter.drawText(x + side * 161, y + 22, "当前" if side == 0 else "建议")
+                        for row in range(4):
+                            for col in range(7):
+                                cell = f"{row},{col}"
+                                other = state.board if side else command.target_board_layout
+                                color = "#435463"
+                                if cell in layout:
+                                    color = "#ffd36b" if layout[cell] != other.get(cell) else "#62dbb0"
+                                painter.setBrush(QColor(color))
+                                painter.drawEllipse(x + side * 161 + col * 16 + row % 2 * 8,
+                                                    y + 28 + (3 - row) * 14, 10, 10)
 
     widget = HUD()
     widget.show()
@@ -180,6 +191,9 @@ def main():
     parser.add_argument("--vision", required=True, type=Path)
     parser.add_argument("--catalog", required=True, type=Path)
     parser.add_argument("--rules", type=Path, help="Optional rule file for the same season as the catalog")
+    parser.add_argument("--position-profiles", type=Path, help="Optional season-scoped combat role and ability profiles")
+    parser.add_argument("--goat-source", type=Path, help="Pinned TFT_GOAT src directory for Set 18 only")
+    parser.add_argument("--goat-raw", type=Path, help="Raw Set 18 CommunityDragon en_us.json")
     parser.add_argument("--telemetry", default=Path("runs/hud"), type=Path)
     args = parser.parse_args()
     geometry = None
@@ -190,7 +204,8 @@ def main():
     else:
         hwnd, geometry = find_game_window()
         source = WGCWindowSource(hwnd)
-    run_processes(LiveFrames(source, args.vision, args.catalog), reflex, LiveDecisionEngine(args.catalog, args.rules),
+    run_processes(LiveFrames(source, args.vision, args.catalog), reflex,
+                  LiveDecisionEngine(args.catalog, args.rules, args.position_profiles, args.goat_source, args.goat_raw),
                   partial(run_overlay, telemetry=args.telemetry, geometry=geometry,
                           require_affinity=args.video is None and args.capture_card is None))
 

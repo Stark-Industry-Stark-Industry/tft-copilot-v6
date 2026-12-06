@@ -1,5 +1,5 @@
 """Fuse 2D/3D observations and solve a small constrained MAP assignment."""
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from math import isfinite, log
 
@@ -29,21 +29,22 @@ class CellVotes:
         if len(self.window) < self.window.maxlen:
             return {}
         result = {}
-        common = set.intersection(*(set(sample) for sample in self.window))
-        for cell in sorted(common):
+        occurrences = Counter(cell for sample in self.window for cell in sample)
+        minimum = (len(self.window) + 1) // 2
+        for cell in sorted(cell for cell, count in occurrences.items() if count >= minimum):
             totals = defaultdict(float)
             for sample in self.window:
-                for candidate in sample[cell]:
+                for candidate in sample.get(cell, ()):
                     unit = candidate.unit
                     totals[(unit.apiName, unit.stars, unit.items)] += candidate.probability
             options = sorted(totals.items(), key=lambda entry: (-entry[1], entry[0]))
             result[cell] = tuple(Candidate(UnitSnapshot(apiName=api, stars=stars, items=items),
-                                          weight / len(self.window))
+                                          weight / occurrences[cell])
                                  for (api, stars, items), weight in options[:4])
         return result
 
 
-def reconcile(cells, *, previous, traits_by_api, trait_counts=None, capacity=None, inventory=None):
+def reconcile(cells, *, previous, traits_by_api, trait_counts=None, capacity=None, inventory=None, emblem_traits=None):
     """Return one unit per anchored cell or None when trusted observations disagree."""
     from scipy.optimize import Bounds, LinearConstraint, milp
     from scipy.sparse import lil_matrix
@@ -63,17 +64,23 @@ def reconcile(cells, *, previous, traits_by_api, trait_counts=None, capacity=Non
         rows.append(({index: 1 for index, (key, _) in enumerate(choices) if key == cell}, 1, 1))
     if trait_counts is not None:
         membership = defaultdict(list)
+        emblems = emblem_traits or {}
         for index, (cell, candidate) in enumerate(choices):
-            if cell in board_cells:
-                membership[candidate.unit.apiName].append(index)
+            if cell not in board_cells:
+                continue
+            unit = candidate.unit
+            traits = set(traits_by_api.get(unit.apiName, ()))
+            traits.update(trait for item in unit.items for trait in emblems.get(item, ()))
+            for trait in traits.intersection(trait_counts):
+                membership[unit.apiName, trait].append(index)
         presence = {}
-        for api, indexes in membership.items():
-            presence[api] = var = len(scores)
+        for key, indexes in membership.items():
+            presence[key] = var = len(scores)
             scores.append(0)
             rows.append(({**dict.fromkeys(indexes, 1), var: -1}, 0, np.inf))
             rows.append(({**dict.fromkeys(indexes, 1), var: -len(indexes)}, -np.inf, 0))
         for name, amount in trait_counts.items():
-            rows.append(({var: 1 for api, var in presence.items() if name in traits_by_api.get(api, ())}, amount, amount))
+            rows.append(({var: 1 for api, var in presence.items() if api[1] == name}, amount, amount))
     if inventory is not None:
         for item, maximum in inventory.items():
             rows.append(({i: candidate.unit.items.count(item) for i, (_, candidate) in enumerate(choices)
@@ -103,7 +110,7 @@ class StableWindow:
             self.scope, self.started, self.completed = scope, timestamp_ms, set()
         if scope[0] == "scout":
             name = "scout" if timestamp_ms - self.started >= 100 else None
-        elif prep_seconds_left is not None and prep_seconds_left <= 1:
+        elif prep_seconds_left is not None and prep_seconds_left <= 2.5:
             name = "late"
         else:
             name = "early" if timestamp_ms - self.started >= 2000 else None

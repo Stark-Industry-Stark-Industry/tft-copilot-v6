@@ -175,6 +175,7 @@ class Observation:
     scouted_id: str | None = None
     fields: Mapping = field(default_factory=dict)
     swords: tuple[str, ...] | None = None
+    alive_opponents: tuple[str, ...] | None = None
 
 
 class ScreenFirewall:
@@ -190,19 +191,31 @@ class ScreenFirewall:
             phase = FsmState.PREP_SCOUTING
         updated = previous.model_dump()
         updated["fsm_state"] = phase
+        updated["scouted_opponent"] = observation.scouted_id if phase == FsmState.PREP_SCOUTING else None
+        if previous.fsm_state == FsmState.GAME_OVER and phase in {FsmState.LOBBY, FsmState.LOADING}:
+            updated = GameState(state_epoch=previous.state_epoch, timestamp_ms=previous.timestamp_ms,
+                                fsm_state=phase).model_dump()
+        if observation.alive_opponents is not None and (observation.home_badge or phase == FsmState.PREP_SCOUTING):
+            updated["alive_opponents"] = observation.alive_opponents
         if phase == FsmState.PREP_SCOUTING and observation.scouted_id:
             opponent_fields = {key: value for key, value in observation.fields.items()
                                if key in {"board", "hp", "level", "gold", "eliminated"}}
             if opponent_fields:
                 old = previous.opponent_cache.get(observation.scouted_id)
-                if old:
-                    opponent_fields = old.model_dump(exclude={"state_epoch", "timestamp_ms"}) | opponent_fields
-                updated["opponent_cache"][observation.scouted_id] = OpponentSnapshot(
-                    state_epoch=previous.state_epoch + 1, timestamp_ms=timestamp_ms, **opponent_fields)
+                old_fields = old.model_dump(exclude={"state_epoch", "timestamp_ms"}) if old else None
+                snapshot = OpponentSnapshot(state_epoch=previous.state_epoch + 1, timestamp_ms=timestamp_ms,
+                                            **((old_fields or {}) | opponent_fields))
+                if snapshot.model_dump(exclude={"state_epoch", "timestamp_ms"}) != old_fields:
+                    updated["opponent_cache"][observation.scouted_id] = snapshot
         elif phase == FsmState.PREP_HOME:
             updated.update({key: value for key, value in observation.fields.items()
                             if key in GameState.model_fields and key not in {
-                                "state_epoch", "timestamp_ms", "fsm_state", "opponent_cache", "eligible_opponents"}})
+                                "state_epoch", "timestamp_ms", "fsm_state", "opponent_cache", "eligible_opponents",
+                                "alive_opponents", "scouted_opponent", "prep_timer_observed_ms"}})
+            if observation.fields.get("prep_seconds_left") is not None and (
+                    updated["prep_seconds_left"] != previous.prep_seconds_left or
+                    updated["stage_round"] != previous.stage_round or previous.prep_timer_observed_ms is None):
+                updated["prep_timer_observed_ms"] = timestamp_ms
             if observation.swords is not None:
                 updated["eligible_opponents"] = observation.swords
         elif phase == FsmState.COMBAT_HOME and observation.home_badge and not observation.returning_control:
@@ -343,6 +356,30 @@ class VisionPipeline:
             yield state
 
 
+def emblem_trait_index(catalog, overrides=None):
+    traits = catalog.get("traits", {})
+    localized = {row.get("en_us", {}).get("name"): api for api, row in traits.items()}
+    resolved = {}
+    for item, row in catalog.get("items", {}).items():
+        if row.get("category") != "EMBLEM":
+            continue
+        stem = item.removesuffix("_Emblem")
+        name = (row.get("en_us", {}).get("name") or "").removesuffix(" Emblem")
+        link = tuple(trait for trait in row.get("associatedTraits", ()) if trait in traits)
+        if not link and stem in traits:
+            link = (stem,)
+        if not link and name in localized:
+            link = (localized[name],)
+        if link:
+            resolved[item] = link
+    for item, values in (overrides or {}).items():
+        links = (values,) if isinstance(values, str) else tuple(values)
+        if item not in catalog.get("items", {}) or any(trait not in traits for trait in links):
+            raise ValueError(f"unknown emblem or trait in {item}")
+        resolved[item] = links
+    return resolved
+
+
 class ConfiguredReader:
     """Phase and glyph models are explicit deployment artifacts; OCR is a per-region fallback."""
     def __init__(self, config: Path, catalog: Path, regions: Regions | None = None):
@@ -359,11 +396,14 @@ class ConfiguredReader:
                         ("home_badge", "return_home", "bench", "board", "rival_board", "items", "augments",
                          "combat_result", "star_flash") if name in specs}
         self.trait_counts = self._classifier(config, specs["trait_counts"]) if specs.get("trait_counts") else None
+        self.equipment_inventory = (self._classifier(config, specs["equipment_inventory"])
+                                    if specs.get("equipment_inventory") else None)
         self.augment_pillar = self._classifier(config, specs["augment_pillar"]) if specs.get("augment_pillar") else None
         self.icons = self._classifier(config, specs["shop"]) if specs.get("shop") else None
         self.digits = DigitCNN(config.parent / specs["digits"]) if "digits" in specs else None
         self.opponents = self._classifier(config, specs["opponents"]) if specs.get("opponents") else None
         self.swords = self._classifier(config, specs["swords"]) if specs.get("swords") else None
+        self.alive_opponents = self._classifier(config, specs["alive_opponents"]) if specs.get("alive_opponents") else None
         self.board_observer = None
         board3d = specs.get("board3d")
         if board3d:
@@ -385,7 +425,8 @@ class ConfiguredReader:
                                                           for key, row in champions.items()},
                 hsv_bounds=board3d["hsv_bounds"], size=board3d["health_bar_size"],
                 frames=board3d.get("vote_frames", 3), min_confidence=board3d.get("min_confidence", .35),
-                item_icons=icons, item_slots=board3d.get("item_slots", ()))
+                item_icons=icons, item_slots=board3d.get("item_slots", ()),
+                emblem_traits=emblem_trait_index(catalog_data, board3d.get("emblem_traits", {})))
 
 
     @staticmethod
@@ -414,6 +455,12 @@ class ConfiguredReader:
     def _layout(units):
         return {f"{index // 7},{index % 7}": unit for index, unit in enumerate(units) if unit}
 
+    def _alive(self, frame):
+        if not self.alive_opponents:
+            return None
+        value = self.alive_opponents.classify(self.regions.crops(frame.image, "opponents"))[0]
+        return None if value is None else () if value == "NONE" else tuple(dict.fromkeys(value.split("|")))
+
     def read(self, frame: Frame) -> Observation:
         return self.read_with_details(frame)[0]
 
@@ -440,7 +487,8 @@ class ConfiguredReader:
                         fields["board"] = observed[0]
                 else:
                     self.board_observer.reset_visibility()
-            return Observation(phase, returning_control=True, scouted_id=target, fields=fields), details
+            return Observation(phase, returning_control=True, scouted_id=target, fields=fields,
+                               alive_opponents=self._alive(frame)), details
         if phase not in {FsmState.PREP_HOME, FsmState.COMBAT_HOME}:
             if self.board_observer:
                 self.board_observer.reset_visibility(new_game=phase in {FsmState.LOBBY, FsmState.GAME_OVER})
@@ -503,9 +551,9 @@ class ConfiguredReader:
         home_confirmed = home[0] == "HOME" if home else label in {"PREP_HOME", "COMBAT_HOME"}
         return_control = returning == ("RETURN",)
         if phase == FsmState.PREP_HOME and home_confirmed and not return_control and self.trait_counts:
-            label = self.trait_counts.classify(self.regions.crops(frame.image, "traits"))[0]
-            if label:
-                parts = [entry.split("@", 1) for entry in label.split("|")]
+            trait_label = self.trait_counts.classify(self.regions.crops(frame.image, "traits"))[0]
+            if trait_label:
+                parts = [entry.split("@", 1) for entry in trait_label.split("|")]
                 if all(len(part) == 2 and part[1].isdecimal() for part in parts):
                     fields["active_traits"] = {name: int(count) for name, count in parts}
         if self.board_observer:
@@ -513,13 +561,19 @@ class ConfiguredReader:
                 if None in self.board_observer.previous:
                     fields.pop("board", None)
                     fields.pop("bench", None)
+                inventory = None
+                if self.equipment_inventory:
+                    inventory_label = self.equipment_inventory.classify(self.regions.crops(frame.image, "items"))[0]
+                    parts = [entry.split("@", 1) for entry in inventory_label.split("|")] if inventory_label else ()
+                    if parts and all(len(part) == 2 and part[1].isdecimal() for part in parts):
+                        inventory = {name: int(count) for name, count in parts}
                 observed = self.board_observer.observe(
                     frame.image, timestamp_ms=frame.timestamp_ms, owner=None, stage=fields["stage_round"],
                     seconds=fields.get("prep_seconds_left"), capacity=fields.get("level"),
-                    trait_counts=fields.get("active_traits"))
+                    trait_counts=fields.get("active_traits"), inventory=inventory)
                 if observed is not None:
                     fields["board"], fields["bench"] = observed
             else:
                 self.board_observer.reset_visibility()
         return Observation(phase, home_badge=home_confirmed, returning_control=return_control,
-                           fields=fields, swords=swords), details
+                           fields=fields, swords=swords, alive_opponents=self._alive(frame)), details
