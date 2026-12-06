@@ -7,6 +7,9 @@ from pathlib import Path
 import json
 
 from adapters.tft_pc.combat_catalog import catalog_tier, load_symbolic_backend
+from adapters.tft_pc.live_strategy import strategic_request
+from adapters.tft_pc.strategy_transport import StrategyTransport
+from core.planner.strategy_llm import StrategyCalls
 from core.combat.evaluator import Backend, CombatEvaluator
 from core.combat.positioning import UnitTactics
 from core.planner.positioning import PositioningPlanner
@@ -26,6 +29,9 @@ class LiveDecisionEngine:
     position_profiles: Path | None = None
     goat_source: Path | None = None
     goat_raw: Path | None = None
+    strategy_data: Path | None = None
+    llm_endpoint: str | None = None
+    llm_model: str | None = None
 
     @cached_property
     def catalog(self):
@@ -79,11 +85,46 @@ class LiveDecisionEngine:
             evaluator = CombatEvaluator({Backend.TICK: GoatTickBackend(bridge, trials=2)})
         return ScoutPositioning(PositioningPlanner(roster, evaluator), self.catalog["set_number"])
 
+    @cached_property
+    def strategist(self):
+        transport = StrategyTransport(self.llm_endpoint, self.llm_model) if self.llm_endpoint and self.llm_model else None
+        return StrategyCalls(transport)
+
+    @cached_property
+    def strategic_policy(self):
+        if self.strategy_data is None:
+            return {}
+        document = json.loads(self.strategy_data.read_bytes())
+        if document["set_number"] != self.catalog["set_number"]:
+            raise ValueError("strategic policy has a different season")
+        return document
+
+    def _present_advice(self, cmd, advice):
+        tip = None
+        if advice.chosen_augment:
+            row = self.catalog["augments"][advice.chosen_augment]
+            name = (row.get("zh_cn") or {}).get("name") or advice.chosen_augment
+            tip = f"推荐强化  {name}"
+        elif advice.pivot_comp:
+            tip = "转型建议已更新，先在备战席留牌"
+        return cmd.model_copy(update={"recommended_augment": advice.chosen_augment, "rationale_zh": advice.rationale_zh,
+                                      "pivot_keep": advice.keep if advice.pivot_comp else (), "strategy_tip": tip})
+
+    def poll(self, state, base):
+        response = self.strategist.poll(state.state_epoch)
+        if response is None:
+            return None
+        self._advice = response
+        return self._present_advice(base, response)
+
     def __call__(self, state: GameState) -> RenderCmd:
         if state.fsm_state in {FsmState.LOBBY, FsmState.GAME_OVER}:
             self.__dict__.pop("matching", None)
             if "positioning" in self.__dict__:
                 self.positioning.clear()
+            if "strategist" in self.__dict__:
+                self.strategist.reset()
+            self._advice = None
             return RenderCmd(state_epoch=state.state_epoch)
         visible = {player for player, snapshot in state.opponent_cache.items() if not snapshot.eliminated}
         alive = visible | set(state.eligible_opponents) if state.alive_opponents is None else set(state.alive_opponents)
@@ -96,12 +137,27 @@ class LiveDecisionEngine:
         if state.fsm_state == FsmState.COMBAT_HOME:
             probable = next(iter(next_pool), None)
             explanation = (f"下轮注意 {probable} 的站位。" if probable else "留意对手前排与主输出的位置。")
-            return RenderCmd(state_epoch=state.state_epoch,
-                             rationale_zh=("战斗开始，观察主输出是否被优先攻击。", explanation),
-                             target_board_layout=preview.layout, positioning_tip=preview.tip)
+            command = RenderCmd(state_epoch=state.state_epoch,
+                                rationale_zh=("战斗开始，观察主输出是否被优先攻击。", explanation),
+                                target_board_layout=preview.layout, positioning_tip=preview.tip)
+            previous = getattr(self, "_advice", None)
+            return (command.model_copy(update={"rationale_zh": previous.rationale_zh,
+                                              "pivot_keep": previous.keep if previous.pivot_comp else ()})
+                    if previous else command)
+        request = None
+        if state.fsm_state in {FsmState.AUGMENT_PICK, FsmState.PREP_HOME}:
+            request = strategic_request(state, self.catalog, self.rules, self.strategic_policy)
+            if request is not None:
+                self._advice = self.strategist.start(request)
+        if state.fsm_state == FsmState.AUGMENT_PICK:
+            command = RenderCmd(state_epoch=state.state_epoch)
+            return self._present_advice(command, self._advice) if request is not None else command
         own = Counter(unit.apiName for unit in (*state.bench, *state.board.values()) if unit and unit.stars == 1)
         targets = tuple(api for api, _ in own.most_common() if api in self.catalog["champions"])
-        strategy = StrategyDirective(source_epoch=state.state_epoch, unit_priorities=targets, tempo_mode="SYMBOLIC",
+        strategic = getattr(self, "_advice", None)
+        strategy = StrategyDirective(source_epoch=state.state_epoch, unit_priorities=targets,
+                                     primary_comp=strategic.primary_comp if strategic else (),
+                                     pivot_comp=strategic.pivot_comp if strategic else (), tempo_mode="SYMBOLIC",
                                      rationale_zh=("优先完成现有对子。", "根据血量和金币决定搜牌深度。"))
         rules, probability = self.rules, 0.0
         if rules and targets and state.level:
@@ -117,8 +173,9 @@ class LiveDecisionEngine:
             plan = plan.model_copy(update={"carousel_ranking": ranked, "item_slams": slams,
                                           "atomic_next_action": action or plan.atomic_next_action,
                                           "guardrail_alerts": tuple(dict.fromkeys((*plan.guardrail_alerts, *alerts)))})
-        return RenderCmd(**(plan.model_dump() | {"target_board_layout": preview.layout}),
-                         positioning_tip=preview.tip)
+        command = RenderCmd(**(plan.model_dump() | {"target_board_layout": preview.layout}),
+                            positioning_tip=preview.tip)
+        return self._present_advice(command, strategic) if request is not None else command
 
     def _slot_probability(self, state, own, target, rules):
         champions = self.catalog["champions"]

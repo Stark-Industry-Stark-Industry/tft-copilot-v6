@@ -218,8 +218,23 @@ class ScreenFirewall:
                 updated["prep_timer_observed_ms"] = timestamp_ms
             if observation.swords is not None:
                 updated["eligible_opponents"] = observation.swords
+        elif phase == FsmState.AUGMENT_PICK:
+            if previous.fsm_state != phase or observation.fields.get("stage_round", previous.stage_round) != previous.stage_round:
+                updated["offered_augments"] = (None, None, None)
+            if "stage_round" in observation.fields:
+                updated["stage_round"] = observation.fields["stage_round"]
+            if observation.fields.get("offered_augments"):
+                updated["offered_augments"] = observation.fields["offered_augments"]
         elif phase == FsmState.COMBAT_HOME and observation.home_badge and not observation.returning_control:
-            updated.update({key: value for key, value in observation.fields.items() if key in {"hp", "stage_round"}})
+            if previous.fsm_state != FsmState.COMBAT_HOME:
+                updated["combat_won"] = None
+                updated["rival_board"] = None
+            updated.update({key: value for key, value in observation.fields.items()
+                            if key in {"hp", "stage_round", "rival_board", "combat_won"}})
+        if phase != FsmState.AUGMENT_PICK:
+            updated["offered_augments"] = (None, None, None)
+        if phase == FsmState.PREP_HOME and previous.fsm_state not in {FsmState.COMBAT_HOME, FsmState.PREP_HOME}:
+            updated["combat_won"] = observation.fields.get("combat_won")
         changed = updated != previous.model_dump()
         updated["state_epoch"] += int(changed)
         updated["timestamp_ms"] = timestamp_ms
@@ -455,6 +470,14 @@ class ConfiguredReader:
     def _layout(units):
         return {f"{index // 7},{index % 7}": unit for index, unit in enumerate(units) if unit}
 
+    def _stage_fields(self, frame):
+        stage = re.search(r"\d{1,2}[-－]\d{1,2}", self.ocr(self.regions.crops(frame.image, "stage")[0]))
+        if stage:
+            phase_parts = tuple(map(int, stage[0].replace("－", "-").split("-")))
+            if min(phase_parts) >= 1:
+                return {"stage_round": f"{phase_parts[0]}-{phase_parts[1]}"}
+        return {}
+
     def _alive(self, frame):
         if not self.alive_opponents:
             return None
@@ -494,15 +517,13 @@ class ConfiguredReader:
                 self.board_observer.reset_visibility(new_game=phase in {FsmState.LOBBY, FsmState.GAME_OVER})
             if phase == FsmState.AUGMENT_PICK:
                 offered = self._read_regions("augments", frame)
-                if offered and all(offered):
+                fields = self._stage_fields(frame)
+                if len(offered) == 3 and all(offered):
                     details["offered"] = offered
+                    fields["offered_augments"] = offered
+                return Observation(phase, fields=fields), details
             return Observation(phase), details
-        fields = {}
-        stage = re.search(r"\d{1,2}[-－]\d{1,2}", self.ocr(self.regions.crops(frame.image, "stage")[0]))
-        if stage:
-            phase_parts = tuple(map(int, stage[0].replace("－", "-").split("-")))
-            if min(phase_parts) >= 1:
-                fields["stage_round"] = f"{phase_parts[0]}-{phase_parts[1]}"
+        fields = self._stage_fields(frame)
         for field_name, roi in (("gold", "gold"), ("hp", "hp"), ("level", "level"), ("xp", "xp"),
                                 ("prep_seconds_left", "clock")):
             crop = self.regions.crops(frame.image, roi)[0]
@@ -530,6 +551,8 @@ class ConfiguredReader:
         rival = self._units("rival_board", frame)
         if rival is not None:
             details["rival_board"] = self._layout(rival)
+            if phase == FsmState.COMBAT_HOME:
+                fields["rival_board"] = details["rival_board"]
         items = self._read_regions("items", frame)
         if items and all(item is not None for item in items):
             def item_snapshot(raw):
@@ -546,6 +569,7 @@ class ConfiguredReader:
         result = self._read_regions("combat_result", frame)
         if result and result[0] in {"WIN", "LOSS"}:
             details["combat_won"] = result[0] == "WIN"
+            fields["combat_won"] = details["combat_won"]
         home = self._read_regions("home_badge", frame)
         returning = self._read_regions("return_home", frame)
         home_confirmed = home[0] == "HOME" if home else label in {"PREP_HOME", "COMBAT_HOME"}

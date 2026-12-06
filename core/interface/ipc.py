@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import multiprocessing as mp
 from queue import Empty, Full
-from time import monotonic
+from time import monotonic, monotonic_ns
 
 from core.schema.models import FsmState, GameState, RenderCmd
 
@@ -14,6 +14,7 @@ class RenderMessage:
     state: GameState
     command: RenderCmd
     slow: bool = False
+    produced_ns: int = 0
 
 
 def accept_epoch(command: RenderCmd, current: int) -> bool:
@@ -83,17 +84,29 @@ def _brain(fast, slow, states, renders, epoch, stop, vision_done, done):
     executor = ThreadPoolExecutor(max_workers=1)
     future = None
     pending = None
+    last_slow = None
+    poll = getattr(slow, 'poll', None)
 
     def publish(state, command, is_slow=False):
         if state.state_epoch == epoch.value and accept_epoch(command, epoch.value):
-            offer_latest(renders, RenderMessage(state, command, is_slow))
+            offer_latest(renders, RenderMessage(state, command, is_slow, monotonic_ns()))
 
     try:
         while not stop.is_set():
             if future is not None and future.done():
                 state, command = future.result()
                 publish(state, command, True)
+                last_slow = state, command
                 future = None
+            if poll is not None and last_slow is not None:
+                polled_state, base = last_slow
+                if polled_state.state_epoch == epoch.value:
+                    correction = poll(polled_state, base)
+                    if correction is not None:
+                        publish(polled_state, correction, True)
+                        last_slow = polled_state, correction
+                else:
+                    last_slow = None
             try:
                 state = states.get(timeout=.02)
             except Empty:
@@ -103,7 +116,8 @@ def _brain(fast, slow, states, renders, epoch, stop, vision_done, done):
             if state is not None and state.state_epoch == epoch.value:
                 publish(state, fast(state))
                 if slow is not None and state.fsm_state in {FsmState.PREP_HOME, FsmState.PREP_SCOUTING,
-                                                               FsmState.COMBAT_HOME, FsmState.CAROUSEL}:
+                                                               FsmState.COMBAT_HOME, FsmState.CAROUSEL,
+                                                               FsmState.AUGMENT_PICK, FsmState.LOBBY, FsmState.GAME_OVER}:
                     pending = state
                 else:
                     pending = None

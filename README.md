@@ -107,3 +107,30 @@ HUD 会在缺少有效对手快照时显示 `[1]` 侦察提示，玩家自行切
 粗筛用轴坐标开局威胁和有限换位搜索。Set 18 可使用相同赛季的真实 Tick 引擎进行并发排序，命令需同时提供 `--goat-source runs/step2-goat-source/src`、`--goat-raw runs/step1-set19/sources/communitydragon/en_us.json`、Set 18 规则和双语参考目录。Set 19 与 Tick 超时时使用具有位置信息的开局战斗代理。可用 `--position-profiles` 注入本赛季角色和能力类型。JSON 顶层包含 `set_number` 和 `units`。后者按 `apiName` 索引，支持 `role`、`power`、`reach`、`pattern`（`line` 或 `cone`）、`jumps`、`zephyr` 和 `aura`。当前 Set 19 静态目录的未知能力依靠战斗角色默认估计。
 
 真实阶段 7 对账可在 `board3d.emblem_traits` 提供已确认的纹章关联。独立的 `equipment_inventory` 视觉分类标签采用 `装备ID@全队库存上限|装备ID@全队库存上限`。只有观察到全队或局面库存上限时才使用此信息，装备栏内的散件数量不可直接当作全队库存。
+
+## Step 9–12 封板与迁移
+
+策略服务默认使用符号估值。可传 `--llm-endpoint` 和 `--llm-model` 连接支持 Chat Completions JSON Schema 的 HTTPS 供应商，密钥从当前进程的 `TFT_LLM_API_KEY` 读取。策略证据只来自当前对局和同赛季目录，3 秒截止，最多 5 次每局。可用 `--strategy-data` 提供同赛季 `augment_payoffs`，每个强化的值为 `AugmentPayoff` 条目数组。未配置或模型失败时使用符号结果。真实遥测可用 HUD 的 `--match-id` 与同一录像标注共用标识，以便跨来源按局去重并隔离训练集。
+
+### 五步迁移 SOP
+
+1. **同步静态包**　为新补丁创建独立输出目录。使用 `cdragon_sync` 下载当前赛季双语目录、图标和源文件清单。标记原始 CommunityDragon 与官方导出分别对应的赛季。
+2. **校验赛季规则**　提供同赛季 `SeasonRules`。迁移脚本核验目录赛季和 1–5 共享卡池层级。商店售价、玩法层级和 Set 18 沙盒配置分别维护。可用 `--dry-run` 离线检查步骤和输入隔离。
+3. **炼油与原型训练**　使用真实同赛季录像、标定帧、视觉配置和锚点，按对局划分训练/独立留出集。对多个录像的原型标签重新索引后训练并导出 ONNX。带独立识别记录的录像可附 `observations`，用结构化结果完成上游未提供的识别。
+4. **排位与残差校准**　在启动终端配置 `RIOT_API_KEY`，拉取指定主补丁并 SQLite 去重。校准从物理验证后的训练录像与训练遥测提取，A、C 分开训练，按对局留出内部验证。若记录已经附带 `baselines.A` 和 `baselines.C`，可直接使用；否则需要同赛季合格基线模型。仓内默认 CombatNet 词表目前只适配 Set 18。Set 19 校准需提供其训练模型生成的 A 特征，并提供 C 特征或可用的同赛季战斗属性目录。初始 ONNX 和模拟头仅用于冒烟测试。
+5. **评测与发布判断**　运行独立 Set 18 八人沙盒与同赛季 L1、L3 评测。同时输出 JSON 与 Markdown，核对 L1 覆盖、L2 同局显著性与 L3 遥测后验。空缺指标保持空值。真实局未验证时保留部署验证项。
+
+```powershell
+& $py -m pipelines.migrate_season --config inputs/set19-migration.json --output runs/set19-release --dry-run
+& $py -m pipelines.migrate_season --config inputs/set19-migration.json --output runs/set19-release
+& $py -m adapters.tft_pc.hud --vision inputs/vision.json --catalog runs/set19-release/static/catalog.json --rules inputs/set19-rules.json --telemetry runs/set19-live
+```
+
+配置顶层包含 `set_number`、`rules`、`communitydragon_patch`、`riot_patch`、`vision`、`anchors`、`train_recordings`、`validation_recordings`、`sandbox_set18` 和 `sandbox_source`。各录像条目用 `match_id`、`video` 及可选 `observations`。可配置 `official_export`、`communitydragon_set`、`device`、`sandbox_games`、`training_telemetry` 和独立的 `telemetry`。需要同一赛季的已训练 GOAT 模型时，可额外设置 `combatnet`、`goat_source`、`goat_raw`。路径相对配置文件，密钥由环境进程提供。
+
+L2 单独复跑可用以下命令。L1 和 L3 接收重复的 `--l1`、`--l3`，后者也支持 SQLite。带对应真实校准头时可传 `--calibration-a`、`--calibration-c` 以核算掉血残差漂移。
+
+```powershell
+& $py -m pipelines.sandbox_benchmark --games 200 --seed-start 4096 --workers 5 --output runs/step11/arena.json
+& $py -m pipelines.eval_benchmark --l2 runs/step11/arena.json --output runs/step11/benchmark_report.json
+```

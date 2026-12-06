@@ -90,6 +90,9 @@ class GameState(Contract):
     item_bench: tuple[ItemSnapshot, ...] = ()
     consumables: Consumables = Field(default_factory=Consumables)
     augments: AugmentSlots = (None, None, None)
+    offered_augments: AugmentSlots = (None, None, None)
+    rival_board: dict[HexCoord, UnitSnapshot] | None = None
+    combat_won: bool | None = None
     active_traits: dict[ApiName, Counter] = Field(default_factory=dict)
     eligible_opponents: tuple[PlayerId, ...] = ()
     alive_opponents: tuple[PlayerId, ...] | None = None
@@ -165,4 +168,7 @@ class ActionPlan(Contract):
 
 class RenderCmd(ActionPlan):
     positioning_tip: str | None = None
+    recommended_augment: ApiName | None = None
+    strategy_tip: str | None = None
+    pivot_keep: tuple[ApiName, ...] = ()
     rationale_zh: tuple[str, str] | None = None

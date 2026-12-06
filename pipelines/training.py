@@ -35,15 +35,15 @@ def _load(path: Path):
         return np.asarray(batch["x"]), np.asarray(batch["y"])
 
 
-def run_training(args, task, architecture, loss, dummy, *, validate=None):
+def run_training(args, task, architecture, loss, dummy, *, validate=None, datasets=None, evaluate=None):
     from onnx import checker
     if args.epochs < 1 or args.batch_size < 1:
         raise ValueError("epochs and batch size must be positive")
-    if args.dummy == bool(args.train or args.val) or (not args.dummy and (not args.train or not args.val)):
+    if datasets is None and (args.dummy == bool(args.train or args.val) or (not args.dummy and (not args.train or not args.val))):
         raise ValueError("supply either --dummy or distinct --train and --val NPZ datasets")
-    if not args.dummy and args.train.resolve() == args.val.resolve():
+    if datasets is None and not args.dummy and args.train.resolve() == args.val.resolve():
         raise ValueError("training and validation paths must differ")
-    if not args.dummy:
+    if datasets is None and not args.dummy:
         with args.train.open("rb") as train_source, args.val.open("rb") as validation_source:
             if file_digest(train_source, "sha256").digest() == file_digest(validation_source, "sha256").digest():
                 raise ValueError("training and validation archives are identical")
@@ -51,7 +51,7 @@ def run_training(args, task, architecture, loss, dummy, *, validate=None):
     torch.manual_seed(args.seed)
     if device.type == "cpu":
         torch.set_num_threads(min(4, os.cpu_count() or 1))
-    train, val = dummy() if args.dummy else (_load(args.train), _load(args.val))
+    train, val = datasets if datasets is not None else dummy() if args.dummy else (_load(args.train), _load(args.val))
     if validate is not None:
         validate(train, val)
     x_train, y_train = (torch.as_tensor(a, device=device) for a in train)
@@ -96,6 +96,8 @@ def run_training(args, task, architecture, loss, dummy, *, validate=None):
     checker.check_model(str(path))
     metrics = {"task": task, "epoch": args.epochs, "device": str(device), "val_loss": val_loss,
                "train_rows": len(x_train), "validation_rows": len(x_val), "dummy": args.dummy}
+    if evaluate is not None:
+        metrics.update(evaluate(model, x_val, y_val, path))
     (args.output / f"{task}.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
     print(json.dumps(metrics))
     return path

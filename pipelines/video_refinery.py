@@ -34,6 +34,7 @@ class LabelFrame:
     star_flash: tuple[int, ...] = ()
     offered: tuple[str, ...] = ()
     baseline_features: tuple[float, ...] = ()
+    baselines: dict[str, tuple[float, ...]] = field(default_factory=dict)
     image: object = field(default=None, compare=False)
 
 
@@ -133,7 +134,7 @@ class VideoRefinery:
                     combat_ended = combat_evidence = None
                     if active and int((state.stage_round or "1-1").split("-")[0]) >= 5:
                         event("positioning", timestamp, label=_board_wire(active.state.board),
-                              rival=_board_wire(active.rival_board))
+                              rival=_board_wire(active.rival_board), state=previous.state.model_dump(mode="json"))
                 if old.fsm_state == FsmState.COMBAT_HOME and state.fsm_state != FsmState.COMBAT_HOME:
                     combat_ended = timestamp
                 if active and current.combat_won is not None:
@@ -150,12 +151,16 @@ class VideoRefinery:
                     if valid_hp_loss(stage, active.state.hp, state.hp, outcome, len(active.rival_board)):
                         event("combat", timestamp, board_a=_board_wire(active.state.board), board_b=_board_wire(active.rival_board),
                               actual_win=outcome, actual_hp_loss=active.state.hp - state.hp,
-                              baseline_features=active.baseline_features)
+                              baseline_features=active.baseline_features, baselines=active.baselines,
+                              stage=stage, stage_round=active.state.stage_round, hp_before=active.state.hp,
+                              hp_after=state.hp, enemy_initial=len(active.rival_board),
+                              level_a=active.state.level)
                     active = combat_ended = combat_evidence = None
                 if old.fsm_state == FsmState.AUGMENT_PICK and state.fsm_state == FsmState.PREP_HOME:
                     chosen = (set(state.augments) - set(old.augments)) - {None}
                     if len(chosen) == 1 and len(previous.offered) == 3 and chosen <= set(previous.offered):
-                        event("augment", timestamp, offered=previous.offered, label=next(iter(chosen)))
+                        event("augment", timestamp, offered=previous.offered, label=next(iter(chosen)),
+                              state=old.model_dump(mode="json"))
                 if old.fsm_state == state.fsm_state == FsmState.PREP_HOME:
                     removed = Counter(item.apiName for item in old.item_bench) - Counter(item.apiName for item in state.item_bench)
                     parts = tuple(sorted(removed.elements()))
@@ -165,21 +170,24 @@ class VideoRefinery:
                                         and old.board[cell].apiName == unit.apiName
                                         and Counter(unit.items)[item] > Counter(old.board[cell].items)[item]]
                         if len(destinations) == 1:
-                            event("slam", timestamp, label={"components": parts, "cell": destinations[0]})
+                            event("slam", timestamp, label={"components": parts, "cell": destinations[0]},
+                                  state=old.model_dump(mode="json"))
                 is_roll = (old.fsm_state == state.fsm_state == FsmState.PREP_HOME and old.stage_round == state.stage_round
                            and all(a != b for a, b in zip(old.shop, state.shop, strict=True))
                            and old.gold is not None and state.gold is not None and old.gold - state.gold == 2)
                 if is_roll:
                     roll_start = roll_start or old
                 elif roll_start and old.gold is not None and old.shop != state.shop:
-                    event("roll_floor", old.timestamp_ms, gold_start=roll_start.gold, label=old.gold)
+                    event("roll_floor", old.timestamp_ms, gold_start=roll_start.gold, label=old.gold,
+                          state=roll_start.model_dump(mode="json"))
                     roll_start = None
             previous = current
         if buffer:
             for index in range(len(buffer)):
                 purchases(list(buffer)[index:])
         if roll_start and previous and previous.state.gold is not None:
-            event("roll_floor", previous.state.timestamp_ms, gold_start=roll_start.gold, label=previous.state.gold)
+            event("roll_floor", previous.state.timestamp_ms, gold_start=roll_start.gold, label=previous.state.gold,
+                  state=roll_start.model_dump(mode="json"))
         from bisect import bisect_left, bisect_right
         verified = []
         for row in events:
@@ -202,7 +210,8 @@ def open_observations(path: Path):
                          rival_board={k: UnitSnapshot.model_validate(v) for k, v in row["rival_board"].items()}
                          if row.get("rival_board") is not None else None, combat_won=row.get("combat_won"),
                          star_flash=tuple(row.get("star_flash", ())), offered=tuple(row.get("offered", ())),
-                         baseline_features=tuple(row.get("baseline_features", ())))
+                         baseline_features=tuple(row.get("baseline_features", ())),
+                         baselines={key: tuple(value) for key, value in row.get("baselines", {}).items()})
 
 
 def _scene_similarity(left, right):
@@ -297,6 +306,7 @@ def main():
     parser.add_argument("--observations", type=Path)
     parser.add_argument("--vision", type=Path)
     parser.add_argument("--anchors", type=Path)
+    parser.add_argument("--match-id", help="Stable identifier used for calibration train/validation grouping")
     parser.add_argument("--catalog", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -310,6 +320,9 @@ def main():
     frames = open_observations(args.observations) if args.observations else observe_video(
         args.video, args.vision, args.catalog, args.anchors)
     events = VideoRefinery(prices, recipes).extract(frames)
+    for event in events:
+        event["match_id"] = args.match_id or (args.video or args.observations).stem
+        event["set_number"] = catalog["set_number"]
     save_datasets(args.video, events, args.output)
     print(json.dumps(dict(Counter(row["kind"] for row in events))))
 
