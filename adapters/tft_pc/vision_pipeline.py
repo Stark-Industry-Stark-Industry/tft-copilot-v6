@@ -275,7 +275,7 @@ class OnnxClassifier:
         self.labels = tuple(labels)
         self.threshold, self.size, self.channels = threshold, size, channels
 
-    def classify(self, images):
+    def rank(self, images, *, top_k=1):
         import cv2
         import numpy as np
         if not images:
@@ -291,7 +291,11 @@ class OnnxClassifier:
             raise ValueError("classifier output and labels do not agree")
         probs = np.exp(logits - logits.max(axis=1, keepdims=True))
         probs /= probs.sum(axis=1, keepdims=True)
-        return tuple(self.labels[int(row.argmax())] if row.max() >= self.threshold else None for row in probs)
+        return tuple(tuple((self.labels[int(i)], float(row[i])) for i in
+                           np.argsort(-row, kind="stable")[:top_k]) for row in probs)
+
+    def classify(self, images):
+        return tuple(ranked[0][0] if ranked[0][1] >= self.threshold else None for ranked in self.rank(images))
 
 
 class DigitCNN(OnnxClassifier):
@@ -345,7 +349,8 @@ class ConfiguredReader:
         specs = json.loads(config.read_bytes())
         self.regions = regions or Regions(config.parent / specs["regions"] if specs.get("regions") else None)
         self.ocr = ChineseOCR()
-        champions = json.loads(catalog.read_bytes())["champions"]
+        catalog_data = json.loads(catalog.read_bytes())
+        champions = catalog_data["champions"]
         self.names = {row["zh_cn"]["name"]: api for api, row in champions.items() if row["zh_cn"]["name"]}
         self.prices = {api: row["cost"] for api, row in champions.items()}
         self.identities = frozenset(champions)
@@ -353,11 +358,35 @@ class ConfiguredReader:
         self.markers = {name: self._classifier(config, specs[name]) for name in
                         ("home_badge", "return_home", "bench", "board", "rival_board", "items", "augments",
                          "combat_result", "star_flash") if name in specs}
+        self.trait_counts = self._classifier(config, specs["trait_counts"]) if specs.get("trait_counts") else None
         self.augment_pillar = self._classifier(config, specs["augment_pillar"]) if specs.get("augment_pillar") else None
         self.icons = self._classifier(config, specs["shop"]) if specs.get("shop") else None
         self.digits = DigitCNN(config.parent / specs["digits"]) if "digits" in specs else None
         self.opponents = self._classifier(config, specs["opponents"]) if specs.get("opponents") else None
         self.swords = self._classifier(config, specs["swords"]) if specs.get("swords") else None
+        self.board_observer = None
+        board3d = specs.get("board3d")
+        if board3d:
+            from .board_geometry import BoardGeometry
+            from .board_observer import BoardObserver
+            profile = dict(board3d["prototype"])
+            if isinstance(profile["labels"], str):
+                names = json.loads((config.parent / profile["labels"]).read_bytes())
+                profile["labels"] = [f"{api}@{stars}" for api, stars in names]
+            traits = {row["en_us"]["name"]: api for api, row in catalog_data.get("traits", {}).items()
+                      if row.get("en_us", {}).get("name")}
+            icons = None
+            if board3d.get("item_slots"):
+                from .item_icons import ItemIcons
+                icons = ItemIcons(catalog.parent, catalog_data["items"])
+            self.board_observer = BoardObserver(
+                BoardGeometry.load(config.parent / board3d["geometry"]), self._classifier(config, profile),
+                identities=self.identities, traits_by_api={key: {traits.get(name, name) for name in row.get("traits", ())}
+                                                          for key, row in champions.items()},
+                hsv_bounds=board3d["hsv_bounds"], size=board3d["health_bar_size"],
+                frames=board3d.get("vote_frames", 3), min_confidence=board3d.get("min_confidence", .35),
+                item_icons=icons, item_slots=board3d.get("item_slots", ()))
+
 
     @staticmethod
     def _classifier(config, spec):
@@ -401,8 +430,20 @@ class ConfiguredReader:
             units = self._units("board", frame)
             if units is not None:
                 fields["board"] = self._layout(units)
+            if self.board_observer:
+                if target:
+                    if target in self.board_observer.previous:
+                        fields.pop("board", None)
+                    observed = self.board_observer.observe(frame.image, timestamp_ms=frame.timestamp_ms,
+                                                           owner=target, stage=None, seconds=None)
+                    if observed is not None:
+                        fields["board"] = observed[0]
+                else:
+                    self.board_observer.reset_visibility()
             return Observation(phase, returning_control=True, scouted_id=target, fields=fields), details
         if phase not in {FsmState.PREP_HOME, FsmState.COMBAT_HOME}:
+            if self.board_observer:
+                self.board_observer.reset_visibility(new_game=phase in {FsmState.LOBBY, FsmState.GAME_OVER})
             if phase == FsmState.AUGMENT_PICK:
                 offered = self._read_regions("augments", frame)
                 if offered and all(offered):
@@ -460,5 +501,25 @@ class ConfiguredReader:
         home = self._read_regions("home_badge", frame)
         returning = self._read_regions("return_home", frame)
         home_confirmed = home[0] == "HOME" if home else label in {"PREP_HOME", "COMBAT_HOME"}
-        return Observation(phase, home_badge=home_confirmed, returning_control=returning == ("RETURN",),
+        return_control = returning == ("RETURN",)
+        if phase == FsmState.PREP_HOME and home_confirmed and not return_control and self.trait_counts:
+            label = self.trait_counts.classify(self.regions.crops(frame.image, "traits"))[0]
+            if label:
+                parts = [entry.split("@", 1) for entry in label.split("|")]
+                if all(len(part) == 2 and part[1].isdecimal() for part in parts):
+                    fields["active_traits"] = {name: int(count) for name, count in parts}
+        if self.board_observer:
+            if phase == FsmState.PREP_HOME and home_confirmed and not return_control and "stage_round" in fields:
+                if None in self.board_observer.previous:
+                    fields.pop("board", None)
+                    fields.pop("bench", None)
+                observed = self.board_observer.observe(
+                    frame.image, timestamp_ms=frame.timestamp_ms, owner=None, stage=fields["stage_round"],
+                    seconds=fields.get("prep_seconds_left"), capacity=fields.get("level"),
+                    trait_counts=fields.get("active_traits"))
+                if observed is not None:
+                    fields["board"], fields["bench"] = observed
+            else:
+                self.board_observer.reset_visibility()
+        return Observation(phase, home_badge=home_confirmed, returning_control=return_control,
                            fields=fields, swords=swords), details

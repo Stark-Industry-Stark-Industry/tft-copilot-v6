@@ -86,3 +86,16 @@ $py = "./.venv/Scripts/python.exe"
 & $py -m pipelines.train_combat_cal --dummy --epochs 1 --device cpu --output runs/step6/combat
 & $py -m pipelines.eval_benchmark --dummy --output runs/step6/metrics.json
 ```
+
+## Step 7 棋盘标定与留出录像评测
+
+用实际录播帧标定当前棋盘皮肤和界面位置。从玩家视角，由下往上编号棋盘四行，每行从左往右编号七列。交互工具依次采集四个角格的脚底、九个备战席格中心和各行的血条垂直偏移。
+
+```powershell
+& $py -m adapters.tft_pc.board_geometry --image inputs/calibration-frame.png --output inputs/board-geometry.json --inspect runs/step7/anchors.json
+& $py -m pipelines.eval_board_capture --video inputs/holdout.mp4 --vision inputs/vision.json --catalog runs/step1-set19/catalog.json --labels inputs/board-holdout.jsonl --output runs/step7/accuracy.json
+```
+
+在已有 `vision.json` 中添加 `board3d`。其 `geometry` 指向标定 JSON，`prototype` 使用原有模型规格并支持将 `labels` 指向 3D 训练脚本的标签文件。实录上测量 HSV 筛选上下界以及血条宽、高的相对范围，分别存入 `hsv_bounds`（两组 HSV 值）及 `health_bar_size`（最小宽、最大宽、最小高、最大高）。可覆盖 `vote_frames`（3–5）和 `min_confidence`。可选 `item_slots` 接受最多三个基于血条中心的相对矩形。其识别模板来自目录中的官方 PNG。可选 `trait_counts` 接受一个独立模型，其分类标签采用 `apiName@人数|apiName@人数`，仅在知道羁绊准确人数时提供给对账器。
+
+留出标注每行为一个 JSON 对象，含 `timestamp_ms`、`board`，自家样本另含九槽 `bench`，对手样本提供 `player`。报告同时计算全格、整帧和已占用格并集的准确率，以便区分分类表现和空格占比。适配器可在已有 2D 识别链运行。当前公开 Set 13 样本只用于视觉定位探针。Set 19 模型训练和保留录像验收使用同赛季真实数据。
